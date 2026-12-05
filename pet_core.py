@@ -1,9 +1,12 @@
 """Small, UI-independent rules for the desktop companion."""
 
 import json
+import copy
+import logging
 import math
 import os
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -82,7 +85,8 @@ def normalize_data(data, now):
         'auto_chase': data.get('auto_chase') is not False,
         'auto_nap': data.get('auto_nap') is not False,
         'last_snack_date': data.get('last_snack_date') if isinstance(data.get('last_snack_date'), str) else '',
-        'working': data.get('working') is True,
+        # A saved session belongs to the previous process, even after a power loss.
+        'working': False,
         'work_session_seconds': session,
         'work_total_seconds': total,
         'reward_marks': {key: int(number(raw_marks.get(key), total // interval,
@@ -133,6 +137,65 @@ def write_save(path, data):
         except (ValueError, UnicodeError):
             pass
     _replace_file(path, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
+
+
+class SaveWriter:
+    """Serialize disk writes off the UI thread, coalescing pending snapshots."""
+
+    def __init__(self, path):
+        self.path = path
+        self._condition = threading.Condition()
+        self._pending = None
+        self._busy = False
+        self._closed = False
+        self._error = None
+        self._thread = None
+
+    def submit(self, data):
+        snapshot = copy.deepcopy(data)
+        with self._condition:
+            if self._closed:
+                raise RuntimeError('Save writer is closed')
+            self._pending = snapshot
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name='pet-save', daemon=True)
+                self._thread.start()
+            self._condition.notify_all()
+
+    def _run(self):
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._pending is not None or self._closed)
+                if self._pending is None:
+                    return
+                snapshot, self._pending = self._pending, None
+                self._busy = True
+            error = None
+            try:
+                write_save(self.path, snapshot)
+            except Exception as exc:
+                error = exc
+                logging.exception('Failed to save pet data')
+            finally:
+                with self._condition:
+                    self._error = error
+                    self._busy = False
+                    self._condition.notify_all()
+
+    def flush(self, timeout=5):
+        with self._condition:
+            complete = self._condition.wait_for(
+                lambda: self._pending is None and not self._busy, timeout)
+            return complete and self._error is None
+
+    def close(self, timeout=5):
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout)
+            return not self._thread.is_alive() and self._error is None
+        return True
 
 
 def behavior_weights(satiety, affection, working, recent):

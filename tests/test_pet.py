@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta
@@ -20,7 +21,7 @@ import pet
 import startup_windows
 from desktop_layout import DesktopLayout, Display, match_windows_display
 from pet_core import (AFFECTION_THRESHOLDS, DAILY_PET_AFFECTION_LIMIT, WORK_AFFECTION_INTERVAL,
-                      affection_tier, behavior_weights, normalize_data, read_save, write_save)
+                      SaveWriter, affection_tier, behavior_weights, normalize_data, read_save, write_save)
 
 
 class DisplayTests(unittest.TestCase):
@@ -49,6 +50,13 @@ class DisplayTests(unittest.TestCase):
 
 
 class StorageTests(unittest.TestCase):
+    def test_previous_work_session_never_resumes_after_restart(self):
+        data = normalize_data({'working': True, 'last_save_time': 1000,
+                               'work_start_time': 100, 'work_total_seconds': 950}, 100000)
+        self.assertFalse(data['working'])
+        self.assertEqual(data['work_session_seconds'], 900)
+        self.assertEqual(data['work_total_seconds'], 950)
+
     def test_unsupported_coordinates_do_not_prevent_loading_other_save_data(self):
         data = normalize_data({'position': [1e30, -10], 'candy_count': 7}, time.time())
         self.assertIsNone(data['position'])
@@ -101,6 +109,52 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(working['bounce'], 0)
         self.assertLess(behavior_weights(80, 50, False, 'wave')['wave'],
                         behavior_weights(80, 50, False, None)['wave'])
+
+
+class SaveWriterTests(unittest.TestCase):
+    def test_slow_disk_does_not_block_submit_and_latest_snapshot_wins(self):
+        entered = threading.Event()
+        release = threading.Event()
+        writes = []
+
+        def slow_write(path, data):
+            if not writes:
+                entered.set()
+                release.wait(5)
+            writes.append(data)
+
+        writer = SaveWriter('unused.json')
+        try:
+            with patch('pet_core.write_save', side_effect=slow_write):
+                writer.submit({'items': [1]})
+                self.assertTrue(entered.wait(2))
+                writer.submit({'items': [2]})
+                latest = {'items': [3]}
+                writer.submit(latest)
+                latest['items'].append(4)
+                self.assertFalse(writer.flush(timeout=0.01))
+                release.set()
+                self.assertTrue(writer.close())
+                self.assertEqual(writes, [{'items': [1]}, {'items': [3]}])
+                with self.assertRaises(RuntimeError):
+                    writer.submit({})
+        finally:
+            release.set()
+            writer.close()
+
+    def test_write_failure_is_reported_and_next_save_can_recover(self):
+        writer = SaveWriter('unused.json')
+        try:
+            with patch('pet_core.write_save', side_effect=OSError('disk unavailable')), \
+                 self.assertLogs(level='ERROR'):
+                writer.submit({'satiety': 70})
+                self.assertFalse(writer.flush())
+            with patch('pet_core.write_save') as write:
+                writer.submit({'satiety': 65})
+                self.assertTrue(writer.close())
+                write.assert_called_once_with('unused.json', {'satiety': 65})
+        finally:
+            writer.close()
 
 
 class PetTests(unittest.TestCase):
@@ -370,6 +424,16 @@ class PetTests(unittest.TestCase):
             load.assert_called_once()
             save.assert_called_once()
 
+    def test_resizing_reuses_decoded_sources(self):
+        keys = {path: image.cacheKey() for path, image in self.p.source_frames.items()}
+        with patch('pet.QImageReader') as reader:
+            self.p.pet_size = self.p.pet_size.expandedTo(self.p.pet_size * 2)
+            self.p.load_frames()
+            reader.assert_not_called()
+        self.assertEqual(keys, {path: image.cacheKey() for path, image in self.p.source_frames.items()})
+        self.assertTrue(all(max(image.width(), image.height()) <= 800
+                            for image in self.p.source_frames.values()))
+
     def test_menu_order_and_persisted_automatic_settings(self):
         menu = self.p.create_menu()
         labels = [action.text() for action in menu.actions() if not action.isSeparator()]
@@ -384,6 +448,7 @@ class PetTests(unittest.TestCase):
         self.assertTrue(actions['自动追鼠标'].isChecked())
         actions['自动追鼠标'].trigger()
         actions['自动小睡'].trigger()
+        self.assertTrue(self.p.save_writer.flush())
         stored, _ = read_save(pet.SAVE_DATA_PATH, pet.LEGACY_DATA_PATH, time.time())
         self.assertFalse(stored['auto_chase'])
         self.assertFalse(stored['auto_nap'])
@@ -470,17 +535,56 @@ class PetTests(unittest.TestCase):
         panel.on_item_completed(item, True)
         self.assertEqual(self.p.candy_count, 1)
 
-    def test_restarting_restores_active_work_but_excludes_offline_time(self):
+    def test_shutdown_ends_work_and_flushes_saved_progress(self):
         self.p.start_work()
         self.p.work_last_tick -= 30
         self.p.save_data()
         saved = self.p.work_session_seconds
         self.p.shutdown()
+        stored = json.loads(Path(pet.SAVE_DATA_PATH).read_text(encoding='utf-8'))
+        self.assertFalse(stored['working'])
+        self.assertEqual(stored['work_start_time'], 0)
+        self.assertAlmostEqual(stored['work_session_seconds'], saved, delta=0.1)
         self.p.deleteLater()
         self.app.processEvents()
         self.p = pet.DesktopPet()
-        self.assertTrue(self.p.working)
+        self.assertFalse(self.p.working)
         self.assertAlmostEqual(self.p.work_session_seconds, saved, delta=0.1)
+
+    def test_power_loss_save_loads_idle_and_preserves_reward_progress(self):
+        self.p.start_work()
+        self.p.work_session_seconds = self.p.work_total_seconds = 899
+        self.p.save_data(flush=True)
+        self.assertTrue(json.loads(Path(pet.SAVE_DATA_PATH).read_text(encoding='utf-8'))['working'])
+        other = pet.DesktopPet()
+        try:
+            self.assertFalse(other.working)
+            self.assertEqual(other.work_start_time, 0)
+            self.assertAlmostEqual(other.work_total_seconds, 899, delta=0.1)
+            other.start_work()
+            other.work_last_tick -= 2
+            other.check_satiety()
+            self.assertEqual(other.candy_count, 1)
+            other.check_satiety()
+            self.assertEqual(other.candy_count, 1)
+        finally:
+            other.shutdown()
+            other.deleteLater()
+
+    def test_windows_session_commit_settles_rewards_without_speech(self):
+        self.p.start_work()
+        self.p.work_total_seconds = WORK_AFFECTION_INTERVAL - 1
+        self.p.work_last_tick -= 2
+        with patch.object(self.p, 'show_speech') as speak:
+            self.p.commit_session(None)
+            self.p.commit_session(None)
+            speak.assert_not_called()
+        stored = json.loads(Path(pet.SAVE_DATA_PATH).read_text(encoding='utf-8'))
+        self.assertFalse(stored['working'])
+        self.assertEqual(stored['affection'], 1)
+        self.assertEqual(stored['burger_count'], 1)
+        self.assertEqual(stored['candy_count'], 8)
+        self.assertTrue(self.p.satiety_timer.isActive())
 
     def test_work_reward_progress_survives_break_and_repeated_start(self):
         self.p.start_work()

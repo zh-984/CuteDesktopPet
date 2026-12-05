@@ -11,7 +11,7 @@ from desktop_layout import DesktopLayout, Display, display_at, match_windows_dis
 from focus_windows import (foreground_window, move_window_anchor, physical_cursor, physical_displays,
                            physical_window_rect, window_monitor, window_pid)
 from pet_core import (AFFECTION_THRESHOLDS, DAILY_PET_AFFECTION_LIMIT, REWARD_INTERVALS,
-                      WORK_AFFECTION_INTERVAL, affection_tier, behavior_weights, read_save, write_save)
+                      WORK_AFFECTION_INTERVAL, SaveWriter, affection_tier, behavior_weights, read_save)
 import startup_windows
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QLabel, QMenu, QMessageBox, QSystemTrayIcon, QCalendarWidget, QComboBox,
@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
 
 from PyQt6.QtCore import (Qt, QEvent, QTimer, QPoint, QPointF, QSize, QRect, QDateTime, QLocale,
                           QStandardPaths, QAbstractListModel, QModelIndex)
-from PyQt6.QtGui import (QPixmap, QTransform, QCursor, QPainter, QColor, QFont,
+from PyQt6.QtGui import (QImageReader, QPixmap, QTransform, QCursor, QPainter, QColor, QFont,
                          QPainterPath, QIcon, QPalette, QTextCharFormat)
 
 
@@ -839,7 +839,8 @@ class DesktopPet(QWidget):
         self.panel_visible = False
         self.todo_panel = TodoPanel(self)
         self.todo_panel_visible = False
-        self.load_frames()
+        self.source_frames = {}
+        self.save_writer = SaveWriter(SAVE_DATA_PATH)
 
         self.state = 'idle'
         self.frame_index = 0
@@ -906,6 +907,7 @@ class DesktopPet(QWidget):
         self.next_stretch_seconds = 45 * 60
         self.last_satiety_check = time.monotonic()
         self.load_data()
+        self.load_frames()
         if self.saved_position:
             point = self.clamp_position(QPoint(*map(int, self.saved_position)))
             self.move(point)
@@ -968,10 +970,10 @@ class DesktopPet(QWidget):
         # startup speeches
         self.startup_timer.start(500)
 
-    def save_data(self):
+    def save_data(self, *, flush=False):
         self.settle_work()
         data = {
-            'version': 3,
+            'version': 4,
             'satiety': round(self.satiety, 2),
             'candy_count': self.candy_count,
             'burger_count': self.burger_count,
@@ -995,12 +997,15 @@ class DesktopPet(QWidget):
             'last_save_time': time.time(),
         }
         try:
-            write_save(SAVE_DATA_PATH, data)
+            self.save_writer.submit(data)
             self.last_checkpoint = time.monotonic()
+            if flush and not self.save_writer.flush():
+                logging.error('Final save did not complete successfully')
         except Exception as e:
             logging.error(f'Failed to save pet data: {e}')
 
     def load_data(self):
+        self.save_writer.flush()
         data, errors = read_save(SAVE_DATA_PATH, LEGACY_DATA_PATH, time.time())
         for error in errors:
             logging.warning('Save recovery: %s', error)
@@ -1016,9 +1021,13 @@ class DesktopPet(QWidget):
             self.pet_size = QSize(data['pet_size'], data['pet_size'])
             self.setFixedSize(self.pet_size)
             self.label.setFixedSize(self.pet_size)
-            self.load_frames()
+            if hasattr(self, 'pixmaps'):
+                self.load_frames()
         self.todo_panel.refresh_items()
+        self.work_last_tick = time.monotonic()
+        self.last_satiety_check = self.work_last_tick
         self.settle_work()
+        self.grant_work_rewards(notify=False)
 
 
     def force_show(self, *, activate=True):
@@ -1142,7 +1151,13 @@ class DesktopPet(QWidget):
         for state, paths in self.raw_frames.items():
             self.pixmaps[state] = []
             for p in paths:
-                source = QPixmap(p)
+                if p not in self.source_frames:
+                    reader = QImageReader(p)
+                    size = reader.size()
+                    if size.width() > 800 or size.height() > 800:
+                        reader.setScaledSize(size.scaled(QSize(800, 800), Qt.AspectRatioMode.KeepAspectRatio))
+                    self.source_frames[p] = QPixmap.fromImage(reader.read())
+                source = self.source_frames[p]
                 if not source.isNull():
                     pm = source.scaled(
                         self.pet_size, Qt.AspectRatioMode.KeepAspectRatio,
@@ -1861,7 +1876,7 @@ class DesktopPet(QWidget):
         extra = max(0, time.monotonic() - self.work_last_tick) if self.working else 0
         return self.work_session_seconds + (extra if extra <= 60 else 0)
 
-    def grant_work_rewards(self):
+    def grant_work_rewards(self, *, notify=True):
         earned = []
         for key, interval in REWARD_INTERVALS.items():
             due = int(self.work_total_seconds // interval)
@@ -1870,7 +1885,7 @@ class DesktopPet(QWidget):
                 setattr(self, key + '_count', getattr(self, key + '_count') + count)
                 self.reward_marks[key] = due
                 earned.append(f"{ {'candy': '糖果', 'burger': '汉堡', 'cake': '蛋糕'}[key]}×{count}")
-        if earned:
+        if earned and notify:
             self.show_speech('陪伴工作奖励：' + '、'.join(earned), 3000, ambient=True)
         return bool(earned)
 
@@ -1958,16 +1973,17 @@ class DesktopPet(QWidget):
         self.refresh_panel()
 
 
-    def end_work(self):
+    def end_work(self, *, notify=True):
         if not self.working:
             return
         self.settle_work()
-        self.grant_work_rewards()
+        self.grant_work_rewards(notify=notify)
         elapsed = self.work_session_seconds
         self.working = False
         self.work_start_time = 0
         h, m = int(elapsed // 3600), int(elapsed % 3600 // 60)
-        self.show_speech(f'辛苦啦！陪你工作了{h}小时{m}分钟，休息一下吧～', 3000)
+        if notify:
+            self.show_speech(f'辛苦啦！陪你工作了{h}小时{m}分钟，休息一下吧～', 3000)
         self.save_data()
         self.refresh_panel()
 
@@ -2177,13 +2193,21 @@ class DesktopPet(QWidget):
         if getattr(self, '_shutting_down', False):
             return
         self._shutting_down = True
+        self.end_work(notify=False)
         self.save_data()
+        if not self.save_writer.close():
+            logging.error('Save writer did not shut down successfully')
         for timer in self.findChildren(QTimer):
             timer.stop()
         self.bubble.hide_timer.stop()
         self.bubble.close()
         self.status_panel.close()
         self.todo_panel.close()
+
+    def commit_session(self, _manager):
+        # Qt emits this for Windows logoff/restart/shutdown, before aboutToQuit.
+        self.end_work(notify=False)
+        self.save_data(flush=True)
 
     def toggle_auto_setting(self, name):
         setattr(self, name, not getattr(self, name))
@@ -2457,6 +2481,7 @@ def main():
         tray = None
 
     app.aboutToQuit.connect(pet.shutdown)
+    app.commitDataRequest.connect(pet.commit_session)
     app.aboutToQuit.connect(lambda: cleanup(local_server, tray))
 
     sys.exit(app.exec())
