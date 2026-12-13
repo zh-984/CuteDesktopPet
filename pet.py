@@ -979,8 +979,10 @@ class DesktopPet(QWidget):
             'burger_count': self.burger_count,
             'cake_count': self.cake_count,
             'todo_list': self.todo_list,
-            'working': self.working,
-            'work_start_time': self.work_start_time,
+            # Only a live process can be working. Even an older reader must treat
+            # the last checkpoint before a power loss as a completed session.
+            'working': False,
+            'work_start_time': 0,
             'work_session_seconds': self.work_session_seconds,
             'work_total_seconds': self.work_total_seconds,
             'reward_marks': self.reward_marks,
@@ -1010,12 +1012,14 @@ class DesktopPet(QWidget):
         for error in errors:
             logging.warning('Save recovery: %s', error)
         for key in ('satiety', 'candy_count', 'burger_count', 'cake_count', 'todo_list',
-                    'affection', 'quiet_mode', 'auto_chase', 'auto_nap', 'last_snack_date', 'working', 'work_session_seconds',
+                    'affection', 'quiet_mode', 'auto_chase', 'auto_nap', 'last_snack_date',
                     'work_total_seconds', 'reward_marks', 'pet_affection_date', 'pet_affection_today',
                     'work_affection_claimed'):
             setattr(self, key, data[key])
-        self.next_stretch_seconds = (int(self.work_session_seconds // 2700) + 1) * 2700
-        self.work_start_time = time.time() if self.working else 0
+        self.working = False
+        self.work_start_time = 0
+        self.work_session_seconds = 0.0
+        self.next_stretch_seconds = 45 * 60
         self.saved_position = data['position']
         if data['pet_size'] != self.pet_size.width():
             self.pet_size = QSize(data['pet_size'], data['pet_size'])
@@ -1873,7 +1877,9 @@ class DesktopPet(QWidget):
         return earned
 
     def get_work_elapsed(self):
-        extra = max(0, time.monotonic() - self.work_last_tick) if self.working else 0
+        if not self.working:
+            return 0.0
+        extra = max(0, time.monotonic() - self.work_last_tick)
         return self.work_session_seconds + (extra if extra <= 60 else 0)
 
     def grant_work_rewards(self, *, notify=True):
@@ -2410,6 +2416,16 @@ def create_desktop_shortcut():
         logging.error(f"Failed to create desktop shortcut: {e}")
 
 
+def update_launch_paths():
+    create_desktop_shortcut()
+    try:
+        registered = startup_windows.registered_command()
+        if registered and registered != startup_windows.startup_command():
+            startup_windows.set_enabled(True)
+    except OSError as error:
+        logging.warning('Could not update startup path: %s', error)
+
+
 def main():
     if sys.argv[1:] == ['--smoke-test']:
         app = QApplication(sys.argv[:1])
@@ -2419,7 +2435,7 @@ def main():
         sys.exit(1 if pixmap.isNull() else 0)
 
     autostart = startup_windows.STARTUP_ARGUMENT in sys.argv[1:]
-    logging.info('Application starting (autostart=%s)', autostart)
+    logging.info('Application starting (autostart=%s, directory=%s)', autostart, get_app_dir())
 
     app = QApplication(sys.argv)
     # When the pet window closes, the whole application must quit.
@@ -2436,6 +2452,10 @@ def main():
             probe.waitForBytesWritten(500)
         probe.disconnectFromServer()
         probe.deleteLater()
+        # A previous build may still own the singleton after sign-in. Point the
+        # next launch at the build the user opened, even in that case.
+        if not autostart:
+            update_launch_paths()
         logging.info('Existing instance found; exiting duplicate launch')
         sys.exit(0)
     probe.deleteLater()
@@ -2448,13 +2468,7 @@ def main():
         sys.exit(1)
 
     if not autostart:
-        create_desktop_shortcut()
-        try:
-            registered = startup_windows.registered_command()
-            if registered and registered != startup_windows.startup_command():
-                startup_windows.set_enabled(True)
-        except OSError as error:
-            logging.warning('Could not update startup path: %s', error)
+        update_launch_paths()
 
     pet = DesktopPet(autostart=autostart)
     local_server.newConnection.connect(lambda: handle_new_connection(local_server, pet))

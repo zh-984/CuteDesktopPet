@@ -57,6 +57,10 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(data['work_session_seconds'], 900)
         self.assertEqual(data['work_total_seconds'], 950)
 
+    def test_missing_legacy_checkpoint_does_not_credit_offline_time(self):
+        data = normalize_data({'working': True, 'work_start_time': 100}, 100000)
+        self.assertEqual(data['work_total_seconds'], 0)
+
     def test_unsupported_coordinates_do_not_prevent_loading_other_save_data(self):
         data = normalize_data({'position': [1e30, -10], 'candy_count': 7}, time.time())
         self.assertIsNone(data['position'])
@@ -471,6 +475,23 @@ class PetTests(unittest.TestCase):
             speak.assert_called_once_with(pet.AUTOSTART_GREETING, 4500, ambient=True)
         boot_pet.shutdown()
 
+    def test_manual_launch_with_running_old_build_updates_existing_launch_paths_only(self):
+        for registered, should_update in [('old.exe --autostart', True), (None, False)]:
+            with self.subTest(registered=registered), patch('pet.sys.argv', ['new.exe']), \
+                 patch('pet.QApplication'), patch('pet.QLocalSocket') as socket, \
+                 patch('pet.create_desktop_shortcut') as shortcut, \
+                 patch.object(startup_windows, 'registered_command', return_value=registered), \
+                 patch.object(startup_windows, 'set_enabled') as update:
+                socket.return_value.waitForConnected.return_value = True
+                with self.assertRaises(SystemExit) as exit_:
+                    pet.main()
+                self.assertEqual(exit_.exception.code, 0)
+                shortcut.assert_called_once()
+                if should_update:
+                    update.assert_called_once_with(True)
+                else:
+                    update.assert_not_called()
+
     def test_petting_cap_survives_reload_and_resets_next_day(self):
         with patch('pet.datetime', wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 19, 12)
@@ -549,14 +570,18 @@ class PetTests(unittest.TestCase):
         self.app.processEvents()
         self.p = pet.DesktopPet()
         self.assertFalse(self.p.working)
-        self.assertAlmostEqual(self.p.work_session_seconds, saved, delta=0.1)
+        self.assertEqual(self.p.get_work_elapsed(), 0)
+        self.assertAlmostEqual(self.p.work_total_seconds, saved, delta=0.1)
 
     def test_power_loss_save_loads_idle_and_preserves_reward_progress(self):
         self.p.start_work()
         self.p.work_session_seconds = self.p.work_total_seconds = 899
         self.p.save_data(flush=True)
-        self.assertTrue(json.loads(Path(pet.SAVE_DATA_PATH).read_text(encoding='utf-8'))['working'])
-        other = pet.DesktopPet()
+        self.assertTrue(self.p.working)
+        stored = json.loads(Path(pet.SAVE_DATA_PATH).read_text(encoding='utf-8'))
+        self.assertFalse(stored['working'])
+        self.assertEqual(stored['work_start_time'], 0)
+        other = pet.DesktopPet(autostart=True)
         try:
             self.assertFalse(other.working)
             self.assertEqual(other.work_start_time, 0)
@@ -570,6 +595,29 @@ class PetTests(unittest.TestCase):
         finally:
             other.shutdown()
             other.deleteLater()
+
+    def test_autostart_never_resumes_old_active_primary_backup_or_portable_save(self):
+        path = Path(pet.SAVE_DATA_PATH)
+        stale = {'version': 3, 'working': True, 'work_start_time': 500,
+                 'last_save_time': 4000, 'work_session_seconds': 3500, 'work_total_seconds': 12500}
+        for source in (path, Path(str(path) + '.bak'), Path(pet.LEGACY_DATA_PATH)):
+            with self.subTest(source=source.name):
+                path.write_text('{broken', encoding='utf-8')
+                Path(str(path) + '.bak').write_text('{broken', encoding='utf-8')
+                source.write_text(json.dumps(stale), encoding='utf-8')
+                other = pet.DesktopPet(autostart=True)
+                try:
+                    other.toggle_panel()
+                    self.assertFalse(other.status_panel.working)
+                    self.assertEqual(other.work_session_seconds, 0)
+                    self.assertEqual(other.next_stretch_seconds, 2700)
+                    self.assertIn('开始工作', [a.text() for a in other.create_menu(from_tray=True).actions()])
+                    other.work_last_tick -= 20
+                    other.check_satiety()
+                    self.assertEqual(other.work_total_seconds, 12500)
+                finally:
+                    other.shutdown()
+                    other.deleteLater()
 
     def test_windows_session_commit_settles_rewards_without_speech(self):
         self.p.start_work()

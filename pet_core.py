@@ -35,9 +35,12 @@ def number(value, default=0.0, minimum=0.0, maximum=float('inf')):
 def normalize_data(data, now):
     if not isinstance(data, dict):
         raise ValueError('Save data must be an object')
-    saved_at = number(data.get('last_save_time'), now)
+    checkpoint = number(data.get('last_save_time'), None)
+    saved_at = checkpoint if checkpoint is not None else now
     legacy_start = number(data.get('work_start_time'))
-    legacy_session = max(0, saved_at - legacy_start) if data.get('working') and legacy_start > 0 else 0
+    # Never use the new process's launch time to fill in a missing checkpoint.
+    legacy_session = (max(0, min(checkpoint, now) - legacy_start)
+                      if data.get('working') is True and legacy_start > 0 and checkpoint is not None else 0)
     session = number(data.get('work_session_seconds'), legacy_session)
     total = number(data.get('work_total_seconds'), session)
     raw_marks = data.get('reward_marks', {})
