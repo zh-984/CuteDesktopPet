@@ -441,7 +441,7 @@ class PetTests(unittest.TestCase):
     def test_menu_order_and_persisted_automatic_settings(self):
         menu = self.p.create_menu()
         labels = [action.text() for action in menu.actions() if not action.isSeparator()]
-        self.assertEqual(labels[-4:], ['打开待办清单', '开启专注模式', '设置', '退出'])
+        self.assertEqual(labels[-5:], ['打开待办清单', '开启游戏模式', '开启专注模式', '设置', '退出'])
         settings = next(action.menu() for action in menu.actions() if action.text() == '设置')
         actions = {action.text(): action for action in settings.actions()}
         interaction = next(action.menu() for action in menu.actions() if action.text() == '互动')
@@ -456,6 +456,72 @@ class PetTests(unittest.TestCase):
         stored, _ = read_save(pet.SAVE_DATA_PATH, pet.LEGACY_DATA_PATH, time.time())
         self.assertFalse(stored['auto_chase'])
         self.assertFalse(stored['auto_nap'])
+
+    def test_game_mode_hides_all_windows_and_restores_from_existing_tray(self):
+        p = self.p
+        p.show()
+        p.toggle_panel()
+        p.toggle_todo_panel()
+        p.start_playful_chase()
+        p.show_speech('test')
+        tray = p.create_menu(from_tray=True)
+        menu = p.create_menu()
+        next(a for a in menu.actions() if a.text() == '开启游戏模式').trigger()
+        self.app.processEvents()
+        self.assertTrue(p.game_mode)
+        for timer in (p.physics_timer, p.anim_timer, p.speech_timer, p.behavior_timer, p.startup_timer):
+            self.assertFalse(timer.isActive())
+        tray.aboutToShow.emit()
+        actions = {a.text(): a for a in tray.actions()}
+        for label in ('互动', '关闭状态栏', '关闭待办清单', '开启专注模式'):
+            self.assertFalse(actions[label].isEnabled(), label)
+        p.show_speech('manual')
+        p.show_speech('ambient', ambient=True)
+        for window in (p, p.status_panel, p.todo_panel, p.bubble):
+            self.assertFalse(window.isVisible())
+        actions['结束游戏模式'].trigger()
+        self.assertTrue(p.isVisible() and p.status_panel.isVisible() and p.todo_panel.isVisible())
+        self.assertFalse(p.bubble.isVisible())
+        self.assertTrue(p.behavior_timer.isActive() and p.speech_timer.isActive())
+        tray.aboutToShow.emit()
+        self.assertTrue(actions['互动'].isEnabled())
+        self.assertIn('开启游戏模式', [a.text() for a in tray.actions()])
+
+    def test_game_mode_keeps_work_rewards_silent_and_shortcut_restores_pet(self):
+        p = self.p
+        p.show()
+        p.start_work()
+        p.toggle_panel()
+        p.toggle_game_mode()
+        p.work_session_seconds = p.work_total_seconds = 2699
+        p.work_last_tick -= 2
+        p.check_satiety()
+        self.assertTrue(p.working and p.satiety_timer.isActive())
+        self.assertEqual(p.candy_count, 3)
+        self.assertEqual(p.next_stretch_seconds, 5400)
+        self.assertFalse(p.stretch_timer.isActive() or p.panel_refresh_timer.isActive())
+        self.assertFalse(p.isVisible() or p.bubble.isVisible())
+        p.force_show()  # Existing instance receives SHOW from a manual relaunch.
+        self.assertFalse(p.game_mode)
+        self.assertTrue(p.isVisible() and p.status_panel.isVisible())
+        self.assertTrue(p.panel_refresh_timer.isActive())
+        self.assertFalse(p.todo_panel.isVisible())
+
+    def test_game_mode_pauses_focus_until_tray_double_click(self):
+        p = self.p
+        p.show()
+        p.toggle_focus()
+        p.focus_bind_at = 0
+        with patch('pet.foreground_window', return_value=(11, 21, False)), \
+             patch('pet.window_pid', return_value=21):
+            p.check_focus()
+            p.toggle_game_mode()
+            self.assertFalse(p.focus_timer.isActive())
+            self.assertFalse(p.isVisible() or p.bubble.isVisible())
+            p.tray_activated(pet.QSystemTrayIcon.ActivationReason.DoubleClick)
+            self.assertTrue(p.focus_timer.isActive() and p.isVisible())
+            self.assertEqual(p.focus_target, (11, 21))
+            self.assertEqual(p.state, 'focus_sleep')
 
     def test_startup_menu_toggle_and_boot_greeting(self):
         with patch.object(startup_windows, 'registered_command', side_effect=[None, None, 'registered']), \

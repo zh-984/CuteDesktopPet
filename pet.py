@@ -875,6 +875,7 @@ class DesktopPet(QWidget):
         self.motion_screen = None
         self.walk_speed = 0.0
         self.chase_until = 0.0
+        self.game_mode = False
         self.focus_target = None
         self.focus_screen = None
         self.focus_bind_at = None
@@ -1036,6 +1037,18 @@ class DesktopPet(QWidget):
 
     def force_show(self, *, activate=True):
         logging.info('force_show called')
+        if self.game_mode:
+            self.game_mode = False
+            if self.focus_target:
+                self.focus_timer.start()
+                self.check_focus()
+            self.behavior_timer.start(random.randint(25, 50) * 1000)
+            self.schedule_next_speech()
+            self.update_image()
+            self.refresh_panel()
+            self.update_panel_position()
+            self.status_panel.setVisible(self.panel_visible)
+            self.todo_panel.setVisible(self.todo_panel_visible)
         if self.isMinimized():
             self.showNormal()
         else:
@@ -1359,6 +1372,8 @@ class DesktopPet(QWidget):
         self.update_image()
 
     def show_speech(self, text, duration=3000, ambient=False):
+        if self.game_mode:
+            return
         if ambient and (self.quiet_mode or self.state == 'sleeping' or self.focus_timer.isActive()):
             return
         cx = int(self.pos_f[0]) + self.pet_size.width() // 2
@@ -1383,7 +1398,7 @@ class DesktopPet(QWidget):
         self.decide_behavior()
 
     def decide_behavior(self):
-        if (self.press_pos is not None or self.click_timer.isActive() or self.focus_timer.isActive()
+        if (self.game_mode or self.press_pos is not None or self.click_timer.isActive() or self.focus_timer.isActive()
                 or QApplication.activePopupWidget()):
             return
         # Don't interrupt active movement, stretching, or short animations.
@@ -1702,7 +1717,38 @@ class DesktopPet(QWidget):
         self.playful_sleep_timer = 0
         self.update_image()
 
+    def tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self.force_show(activate=False)
+
+    def toggle_game_mode(self):
+        if self.game_mode:
+            self.force_show(activate=False)
+            return
+
+        self.game_mode = True
+        self.hide()
+        # Keep the panel preferences, but suspend their windows and visual timers.
+        self.status_panel.hide()
+        self.todo_panel.hide()
+        self.bubble.hide()
+        for timer in (self.click_timer, self.startup_timer, self.bubble.hide_timer,
+                      self.behavior_timer, self.speech_timer, self.panel_refresh_timer, self.focus_timer):
+            timer.stop()
+        self.focus_bind_at = self.focus_away_at = self.focus_knock_at = None
+        self.focus_warned = False
+        if self.focus_target:
+            self.sleep_in_corner()
+        elif self.state not in ('sleeping', 'pajamas', 'hungry'):
+            if self.state in ('jump', 'fall', 'playful_bounce'):
+                y = self.playful_bounce_base_y if self.state == 'playful_bounce' else self.ground_y
+                self.move(self.x(), y)
+                self.pos_f[1] = float(y)
+            self.start_idle()
+
     def toggle_focus(self):
+        if self.game_mode:
+            return
         if self.focus_timer.isActive():
             self.stop_focus('专注结束，休息一下吧～')
             return
@@ -1755,6 +1801,8 @@ class DesktopPet(QWidget):
         return self.screens_by_device.get(window_monitor(handle).casefold())
 
     def check_focus(self):
+        if not self.focus_timer.isActive():
+            return
         now = time.monotonic()
         if self.focus_bind_at is not None and now < self.focus_bind_at:
             return
@@ -1896,6 +1944,8 @@ class DesktopPet(QWidget):
         return bool(earned)
 
     def refresh_panel(self):
+        if self.game_mode:
+            return
         tip = (f'葡萄冻冻 · 亲密度 {self.affection} · {affection_tier(self.affection)} 阶\n'
                '单击玩耍 · 双击摸头 · 按住拖动搬家 · 右键菜单')
         if self.toolTip() != tip:
@@ -1921,6 +1971,8 @@ class DesktopPet(QWidget):
 
 
     def toggle_panel(self):
+        if self.game_mode:
+            return
         self.panel_visible = not self.panel_visible
         if self.panel_visible:
             self.refresh_panel()
@@ -1932,6 +1984,8 @@ class DesktopPet(QWidget):
             self.panel_refresh_timer.stop()
 
     def toggle_todo_panel(self):
+        if self.game_mode:
+            return
         self.todo_panel_visible = not self.todo_panel_visible
         if self.todo_panel_visible:
             self.update_panel_position()
@@ -1972,7 +2026,7 @@ class DesktopPet(QWidget):
         self.work_session_seconds = 0.0
         self.work_last_tick = time.monotonic()
         self.next_stretch_seconds = 45 * 60
-        if not self.focus_timer.isActive():
+        if not self.game_mode and not self.focus_timer.isActive():
             self.start_idle()
         self.show_speech('我会陪你一起努力，休息后零食进度也会保留喔。', 3000)
         self.save_data()
@@ -2010,7 +2064,8 @@ class DesktopPet(QWidget):
                 busy = self.state in ('drag', 'jump', 'run', 'fall', 'stretch', 'eat', 'petted')
                 if not busy:
                     self.next_stretch_seconds = (int(self.work_session_seconds // 2700) + 1) * 2700
-                    if not self.quiet_mode and not self.focus_timer.isActive() and self.state != 'sleeping':
+                    if (not self.game_mode and not self.quiet_mode and not self.focus_timer.isActive()
+                            and self.state != 'sleeping'):
                         self.start_stretch()
         elif self.satiety <= 0 and not self.focus_timer.isActive() and self.state in ('idle', 'pajamas'):
             self.start_hungry()
@@ -2271,11 +2326,13 @@ class DesktopPet(QWidget):
             return action
 
         def can_interrupt():
-            return not self.focus_timer.isActive()
+            return not self.game_mode and not self.focus_timer.isActive()
 
         if from_tray:
             add(menu, '显示桌宠', self.force_show)
         interaction = menu.add_toggleable_submenu('互动')
+        interaction.setEnabled(not self.game_mode)
+        menu.aboutToShow.connect(lambda: interaction.setEnabled(not self.game_mode))
         add(interaction, '摸摸头 ♥', self.pet_head, enabled=can_interrupt)
         add(interaction, '领取今日零食', self.daily_snack)
         interaction.addSeparator()
@@ -2287,9 +2344,13 @@ class DesktopPet(QWidget):
         add(interaction, '跳舞', self.start_dance, enabled=can_interrupt)
         menu.addSeparator()
         add(menu, lambda: '结束工作' if self.working else '开始工作', self.toggle_work)
-        add(menu, lambda: '关闭状态栏' if self.panel_visible else '打开状态栏', self.toggle_panel)
-        add(menu, lambda: '关闭待办清单' if self.todo_panel_visible else '打开待办清单', self.toggle_todo_panel)
-        add(menu, lambda: '结束专注模式' if self.focus_timer.isActive() else '开启专注模式', self.toggle_focus)
+        add(menu, lambda: '关闭状态栏' if self.panel_visible else '打开状态栏', self.toggle_panel,
+            enabled=lambda: not self.game_mode)
+        add(menu, lambda: '关闭待办清单' if self.todo_panel_visible else '打开待办清单', self.toggle_todo_panel,
+            enabled=lambda: not self.game_mode)
+        add(menu, lambda: '结束游戏模式' if self.game_mode else '开启游戏模式', self.toggle_game_mode)
+        add(menu, lambda: '结束专注模式' if self.focus_target or self.focus_timer.isActive() else '开启专注模式',
+            self.toggle_focus, enabled=lambda: not self.game_mode)
         menu.addSeparator()
         settings = menu.add_toggleable_submenu('设置')
         add(settings, '安静陪伴', self.toggle_quiet, enabled=can_interrupt, checked=lambda: self.quiet_mode)
@@ -2486,6 +2547,7 @@ def main():
             tray_icon_path = resource_path('assets/processed/idle_0.png')
         tray = QSystemTrayIcon(QIcon(tray_icon_path), app)
         tray.setToolTip('葡萄冻冻')
+        tray.activated.connect(pet.tray_activated)
         tray.setVisible(True)
 
 
